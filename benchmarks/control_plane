@@ -1,0 +1,156 @@
+#!/usr/libexec/atf-sh
+# SPDX-License-Identifier: BSD-2-Clause
+
+. "$(atf_get_srcdir)/../common.subr"
+. "$(atf_get_srcdir)/cases.subr"
+
+bench_setup()
+{
+	two_interfaces
+	src="$(atf_get_srcdir)/helpers"
+	rounds=$(atf_config_get rounds 1)
+	count=$(atf_config_get routes 128)
+	case "$rounds" in ''|*[!0-9]*|0) atf_fail "Invalid rounds: $rounds";; esac
+	case "$count" in ''|*[!0-9]*|0) atf_fail "Invalid routes: $count";; esac
+	[ "$rounds" -le 100 ] && [ "$count" -le 1000000 ] ||
+	    atf_fail "Maximum 100 rounds and 1000000 routes"
+	uname -v
+	atf_check -o ignore sysctl net.route.algo.inet.algo=radix4
+	atf_check -o ignore sysctl net.route.algo.inet6.algo=radix6
+}
+
+rt_bench()
+{
+	bench_setup
+	build_helper rtbench "$src/rtbench.c"
+	./rtbench "$1" "$count" "$rounds" "${left}a" 192.0.2.2 192.0.2.3 ||
+	    atf_fail "rtbench $1"
+}
+
+group_bench()
+{
+	bench_setup
+	build_helper mpbench "$src/mpbench.c"
+	case "$1" in
+	equal)	set -- ecmp "$count" "$rounds" 1 1 ;;
+	unequal) set -- ecmp "$count" "$rounds" 3 5 ;;
+	mixed)	set -- mixed "$count" "$rounds" ;;
+	wide)	set -- wide 60 "$rounds" "$2" ;;
+	event)	local groups="$count"
+		[ "$2" != empty ] || groups=0
+		set -- event "${right}a" "$groups" "$rounds" "$3" ;;
+	esac
+	./mpbench "$@" || atf_fail "mpbench $*"
+}
+
+phase_bench()
+{
+	local worker="$1" api="$2" family="$3"
+	shift 3
+	bench_setup
+	if [ "$worker" = scale ]; then
+		if [ "$family" = 4 ]; then
+			atf_check -o ignore route -4 add 198.18.0.0/16 192.0.2.2
+			atf_check -o ignore route -4 add 198.18.1.0/24 192.0.2.3
+		else
+			atf_check -o ignore route -6 add 2001:db8:abcd::/48 2001:db8:1::2
+			atf_check -o ignore route -6 add 2001:db8:abcd:1::/64 2001:db8:1::3
+		fi
+	fi
+	case "$worker" in
+	group|upsert|control|scale)
+		if [ "$worker" = upsert ]; then
+			build_helper upsert -DROUTE_UPSERT "$src/control.c" "$src/nl.c" "$src/rs.c"
+		else
+			build_helper "$worker" "$src/$worker.c" "$src/nl.c" "$src/rs.c"
+		fi
+		;;
+	esac
+	case " $* " in
+	*" --listener "*|*" --walk "*)
+		local name=listener
+		[ "$worker" != walk ] || name=walk
+		atf_check cc -O2 -Dmain=crud_main -c "$src/control.c" -o control.o
+		build_helper "$name" "$src/$name.c" control.o "$src/nl.c" "$src/rs.c"
+		;;
+	esac
+	if [ "$worker" = walk ]; then
+		local trial
+		for trial in $(jot "$rounds"); do
+			if [ "$trial" -gt 1 ]; then
+				# A downed interface still owns its static routes.
+				atf_check ifconfig "${left}a" destroy
+				unlist_interface "${left}a"
+				unlist_interface "${left}b"
+				left=$(vnet_mkepair)
+				atf_check ifconfig "${left}a" inet 192.0.2.1/24 up
+				atf_check ifconfig "${left}b" up
+			fi
+			python3 "$(atf_get_srcdir)/phases.py" walk "$api" "$family" \
+			    --routes "$count" --widths "$1" --walk "${left}a" "$3" "$4" ||
+			    atf_fail "walk $4 trial $trial"
+		done
+		return
+	fi
+	python3 "$(atf_get_srcdir)/phases.py" "$worker" "$api" "$family" \
+	    --routes "$count" --rounds "$rounds" "$@" || atf_fail "$worker $api IPv$family"
+}
+
+million_routes()
+{
+	[ "$(atf_config_get large no)" = yes ] || atf_skip "Set routing.large=yes"
+	phase_bench scale "$1" "$2" --routes 1000000 --widths 1
+}
+
+atf_init_test_cases()
+{
+	local mode name api af id listener action width layout
+
+	for mode in nl-gw nl-gw-metric nl-nhid nl-nhid-metric nl-nhid-vary \
+	    rs-change rs-change-metric; do
+		name=$(echo "$mode" | tr '-' '_')
+		benchmark_case "$name" "Time acknowledged $mode route operations" rt_bench "$mode"
+	done
+	for mode in equal unequal mixed; do
+		benchmark_case "mp_$mode" "Measure $mode multipath groups" group_bench "$mode"
+	done
+	benchmark_case mp_wide 'Grow and shrink a 60-member group' group_bench wide 0
+	benchmark_case mp_wide_tiers 'Grow and shrink a two-tier group' group_bench wide 1
+	benchmark_case mp_event_empty 'Time interface events without groups' group_bench event empty 0
+	benchmark_case mp_event_groups 'Recompile groups on interface events' group_bench event groups 0
+	benchmark_case mp_event_tiers 'Recompile two-tier groups' group_bench event groups 1
+
+	for af in 4 6; do
+		for api in nl rs; do
+			id="${api}${af}"
+			benchmark_case "${id}_control" "IPv$af $api route lifecycle, weights and metrics" \
+			    phase_bench control "$api" "$af"
+			benchmark_case "${id}_shared_gateway" "IPv$af $api shared gateway across metrics" \
+			    phase_bench control "$api" "$af" --widths 2 --shared
+			if [ "$api" = nl ]; then set -- 2 4 64; else set -- 1 4 64; fi
+			benchmark_case "${id}_group" "IPv$af $api whole-group and member updates" \
+			    phase_bench group "$api" "$af" --widths "$@"
+			for listener in rs nl; do
+				benchmark_case "${id}_listeners_${listener}" \
+				    "IPv$af notifications received via $listener for updates via $api" \
+				    phase_bench control "$api" "$af" --widths 1 4 --listener "$listener"
+			done
+			benchmark_case "${id}_scale" "IPv$af $api exact, LPM and 512-prefix table cycle" \
+			    phase_bench scale "$api" "$af" --routes 512 --widths 1 2
+			benchmark_case "${id}_million" "IPv$af $api million-prefix table cycle" \
+			    million_routes "$api" "$af"
+		done
+		benchmark_case "nl${af}_upsert" "IPv$af CREATE | REPLACE on fresh and existing routes" \
+		    phase_bench upsert nl "$af" --widths 1 2
+	done
+
+	for action in down delete-address; do
+		name=$(echo "$action" | tr '-' '_')
+		for width in 1 4 8 64; do
+			layout=constant
+			[ "$width" != 4 ] || layout=varied
+			benchmark_case "walk_${name}_${width}" "IPv4 $action walk with $width paths" \
+			    phase_bench walk rs 4 "$width" --walk "$layout" "$action"
+		done
+	done
+}

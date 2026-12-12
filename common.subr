@@ -1,0 +1,48 @@
+# SPDX-License-Identifier: BSD-2-Clause
+
+. /usr/tests/sys/common/vnet.subr
+
+routing_init()
+{
+	[ "$(sysctl -n security.jail.jailed)" = 1 ] ||
+	    atf_fail "Run this case with Kyua's VNET jail execution environment"
+	vnet_init
+	atf_check -o ignore ifconfig lo0 inet 127.0.0.1/8 up
+	atf_check -o ignore sysctl net.inet6.ip6.dad_count=0
+	atf_check -o ignore ifconfig lo0 inet6 ::1/128 alias
+}
+
+# Poll a predicate, retaining its last output when it fails to converge.
+wait_for()
+{
+	local attempts="$1" i=0
+	shift
+	while [ "$i" -lt "$attempts" ]; do
+		if "$@" >wait.out 2>&1; then
+			return 0
+		fi
+		sleep 0.1
+		i=$((i + 1))
+	done
+	cat wait.out >&2
+	atf_fail "Timed out waiting for $*"
+}
+
+two_interfaces()
+{
+	routing_init
+	left=$(vnet_mkepair)
+	right=$(vnet_mkepair)
+	atf_check ifconfig "${left}a" inet 192.0.2.1/24 up
+	atf_check ifconfig "${left}b" up
+	atf_check ifconfig "${right}a" inet 203.0.113.1/24 up
+	atf_check ifconfig "${right}b" up
+	atf_check ifconfig "${left}a" inet6 2001:db8:1::1/64
+}
+
+build_helper()
+{
+	local name="$1"
+	shift
+	atf_check -o ignore cc -O2 -Wall -o "$name" "$@"
+}

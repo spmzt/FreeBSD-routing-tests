@@ -1,0 +1,203 @@
+#!/usr/libexec/atf-sh
+# SPDX-License-Identifier: BSD-2-Clause
+
+. "$(atf_get_srcdir)/../common.subr"
+
+geneve()
+{
+	local mode="$1" af="$2" pair local_ip peer_ip underlay mask
+	routing_init
+	pair=$(vnet_mkepair)
+	vnet_mkjail peer "${pair}b"
+	atf_check -o ignore sysctl -j peer net.inet6.ip6.dad_count=0
+	if [ "$af" = 4 ]; then
+		local_ip=192.0.2.1; peer_ip=192.0.2.2; underlay=inet; mask=30
+	else
+		local_ip=2001:db8:1::1; peer_ip=2001:db8:1::2; underlay=inet6; mask=64
+	fi
+	atf_check ifconfig "${pair}a" "$underlay" "$local_ip/$mask" up
+	atf_check ifconfig -j peer "${pair}b" "$underlay" "$peer_ip/$mask" up
+	atf_check -o ignore ifconfig geneve0 create genevemode "$mode" \
+	    geneveid 22 genevelocal "$local_ip" geneveremote "$peer_ip" up
+	list_interface geneve0
+	atf_check -o ignore ifconfig -j peer geneve0 create genevemode "$mode" \
+	    geneveid 22 genevelocal "$peer_ip" geneveremote "$local_ip" up
+	atf_check ifconfig geneve0 inet 198.51.100.1/24
+	atf_check ifconfig -j peer geneve0 inet 198.51.100.2/24
+	atf_check ifconfig geneve0 inet6 2001:db8:2::1/64
+	atf_check ifconfig -j peer geneve0 inet6 2001:db8:2::2/64
+	wait_for 30 ping -nc1 -t1 198.51.100.2
+	wait_for 30 ping -6 -nc1 -t1 2001:db8:2::2
+	atf_check ifconfig geneve0 genevettl inherit genevedscpinherit
+	atf_check -o match:'ttl: inherit.*dscp: inherit' ifconfig -v geneve0
+	wait_for 30 ping -nc1 -t1 198.51.100.2
+	wait_for 30 ping -6 -nc1 -t1 2001:db8:2::2
+}
+
+atf_test_case fib_isolation cleanup
+fib_isolation_head()
+{
+	atf_set descr 'Resolve identical overlay destinations separately in FIB 0 and FIB 2'
+	atf_set require.user root
+}
+fib_isolation_body()
+{
+	local first overlay
+	routing_init
+	atf_check -o ignore sysctl net.add_addr_allfibs=0
+	atf_check -o ignore sysctl net.fibs=3
+	first=$(vnet_mkepair)
+	overlay=$(vnet_mkepair)
+	atf_check ifconfig "${overlay}a" fib 2
+	atf_check ifconfig "${first}a" inet 192.0.2.1/24 up
+	atf_check ifconfig "${overlay}a" inet 203.0.113.1/24 up
+	atf_check ifconfig "${first}a" inet6 2001:db8:1::1/64
+	atf_check ifconfig "${overlay}a" inet6 2001:db8:2::1/64
+	for af in 4 6; do
+		local gw0 gw2 prefix addr
+		if [ "$af" = 4 ]; then
+			gw0=192.0.2.2; gw2=203.0.113.2; prefix=198.18.0.0/24; addr=198.18.0.1
+		else
+			gw0=2001:db8:1::2; gw2=2001:db8:2::2; prefix=2001:db8:f::/64; addr=2001:db8:f::1
+		fi
+		atf_check -o ignore route "-$af" add -fib 0 "$prefix" "$gw0"
+		atf_check -o ignore route "-$af" add -fib 2 "$prefix" "$gw2"
+		atf_check -o match:"gateway: $gw0" route "-$af" -n get -fib 0 "$addr"
+		atf_check -o match:"gateway: $gw2" route "-$af" -n get -fib 2 "$addr"
+		atf_check -o ignore route "-$af" delete -fib 2 "$prefix"
+		atf_check -o match:"gateway: $gw0" route "-$af" -n get -fib 0 "$addr"
+		if route "-$af" -n get -fib 2 "$addr"; then
+			atf_fail "FIB 2 still resolves $addr after withdrawal"
+		fi
+	done
+}
+fib_isolation_cleanup()
+{
+	vnet_cleanup
+}
+
+atf_test_case geneve_l2_ipv4 cleanup
+geneve_l2_ipv4_head()
+{
+	atf_set descr "Geneve l2 over IPv4 with both inner address families"
+	atf_set require.user root
+	atf_set require.kmods if_geneve
+}
+geneve_l2_ipv4_body()
+{
+	geneve l2 4
+}
+geneve_l2_ipv4_cleanup()
+{
+	vnet_cleanup
+}
+
+atf_test_case geneve_l2_ipv6 cleanup
+geneve_l2_ipv6_head()
+{
+	atf_set descr "Geneve l2 over IPv6 with both inner address families"
+	atf_set require.user root
+	atf_set require.kmods if_geneve
+}
+geneve_l2_ipv6_body()
+{
+	geneve l2 6
+}
+geneve_l2_ipv6_cleanup()
+{
+	vnet_cleanup
+}
+
+atf_test_case geneve_l3_ipv4 cleanup
+geneve_l3_ipv4_head()
+{
+	atf_set descr "Geneve l3 over IPv4 with both inner address families"
+	atf_set require.user root
+	atf_set require.kmods if_geneve
+}
+geneve_l3_ipv4_body()
+{
+	geneve l3 4
+}
+geneve_l3_ipv4_cleanup()
+{
+	vnet_cleanup
+}
+
+atf_test_case geneve_l3_ipv6 cleanup
+geneve_l3_ipv6_head()
+{
+	atf_set descr "Geneve l3 over IPv6 with both inner address families"
+	atf_set require.user root
+	atf_set require.kmods if_geneve
+}
+geneve_l3_ipv6_body()
+{
+	geneve l3 6
+}
+geneve_l3_ipv6_cleanup()
+{
+	vnet_cleanup
+}
+
+atf_test_case bridge_input_fib cleanup
+bridge_input_fib_head()
+{
+	atf_set descr "Route packets received on a bridge through the bridge's FIB"
+	atf_set require.user root
+	atf_set require.kmods if_bridge
+}
+bridge_input_fib_body()
+{
+	local ingress egress bridge af dst
+	routing_init
+	atf_check -o ignore sysctl net.fibs=3 net.add_addr_allfibs=0
+	atf_check -o ignore sysctl net.inet.ip.forwarding=1 net.inet6.ip6.forwarding=1
+	ingress=$(vnet_mkepair)
+	egress=$(vnet_mkepair)
+	bridge=$(vnet_mkbridge)
+	vnet_mkjail source "${ingress}b"
+	vnet_mkjail sink "${egress}b"
+	atf_check -o ignore sysctl -j source net.inet6.ip6.dad_count=0
+	atf_check -o ignore sysctl -j sink net.inet6.ip6.dad_count=0
+
+	# The member receives in FIB 0. The bridge owns the gateway in FIB 2.
+	atf_check ifconfig "${ingress}a" up
+	atf_check ifconfig "$bridge" fib 2 addm "${ingress}a" up
+	atf_check ifconfig "$bridge" inet 192.0.2.1/24
+	atf_check ifconfig "$bridge" inet6 2001:db8:1::1/64
+	atf_check ifconfig -j source "${ingress}b" inet 192.0.2.2/24 up
+	atf_check ifconfig -j source "${ingress}b" inet6 2001:db8:1::2/64
+	atf_check ifconfig "${egress}a" fib 2
+	atf_check ifconfig "${egress}a" inet 203.0.113.1/24 up
+	atf_check ifconfig "${egress}a" inet6 2001:db8:2::1/64
+	atf_check ifconfig -j sink "${egress}b" inet 203.0.113.2/24 up
+	atf_check ifconfig -j sink "${egress}b" inet6 2001:db8:2::2/64
+	atf_check -o ignore route -j source -4 add default 192.0.2.1
+	atf_check -o ignore route -j source -6 add default 2001:db8:1::1
+	atf_check -o ignore route -j sink -4 add default 203.0.113.1
+	atf_check -o ignore route -j sink -6 add default 2001:db8:2::1
+	for af in 4 6; do
+		dst=203.0.113.2
+		[ "$af" = 4 ] || dst=2001:db8:2::2
+		if route "-$af" -n get -fib 0 "$dst"; then
+			atf_fail "FIB 0 unexpectedly reaches the sink $dst"
+		fi
+		atf_check -o match:"interface: ${egress}a" route "-$af" -n get -fib 2 "$dst"
+		wait_for 30 jexec source ping "-$af" -n -c1 -t1 "$dst"
+	done
+}
+bridge_input_fib_cleanup()
+{
+	vnet_cleanup
+}
+
+atf_init_test_cases()
+{
+	atf_add_test_case bridge_input_fib
+	atf_add_test_case fib_isolation
+	atf_add_test_case geneve_l2_ipv4
+	atf_add_test_case geneve_l2_ipv6
+	atf_add_test_case geneve_l3_ipv4
+	atf_add_test_case geneve_l3_ipv6
+}

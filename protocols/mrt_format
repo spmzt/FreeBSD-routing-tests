@@ -1,0 +1,98 @@
+#!/usr/libexec/atf-sh
+# SPDX-License-Identifier: BSD-2-Clause
+
+atf_test_case inventory
+inventory_head()
+{
+	atf_set descr "Count distinct MRT destinations and preserve input during replay preparation"
+	atf_set require.progs python3
+}
+inventory_body()
+{
+	PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$(atf_get_srcdir)" python3 - <<'PY' ||
+import ipaddress
+from pathlib import Path
+import struct
+import mrt
+
+source = Path("source.mrt")
+# Four byte-aligned routes and a /25 with different unused low bits.
+records = []
+for subtype, network in [(2, "8.8.8.0/24"), (4, "2606:4700::/32")]:
+    net = ipaddress.ip_network(network)
+    prefix = net.network_address.packed[:net.prefixlen // 8]
+    header = struct.pack("!IB", 0, net.prefixlen)
+    entry = struct.pack("!HHIH", 1, 0, 0, 0)
+    records.extend([mrt.record(subtype, header + prefix + entry)] * 2)
+for last in (128, 191):
+    records.append(mrt.record(2, struct.pack("!IB", 0, 25) + bytes([8, 8, 9, last]) + entry))
+data = b"".join(records)
+source.write_bytes(data)
+counts, samples = mrt.inventory(source)
+assert counts == {4: 2, 6: 1}, counts
+assert set(samples[4]) == {"8.8.8.0/24", "8.8.9.128/25"}, samples
+assert samples[6] == ["2606:4700::/32"], samples
+small = Path("sample.mrt")
+mrt.subset(source, small, 1)
+assert mrt.inventory(small)[0] == {4: 1, 6: 1}
+out = Path("copy.mrt")
+mrt.write_fixture(out, source)
+assert source.read_bytes() == data and out.read_bytes().startswith(data)
+with out.open("rb") as stream:
+    stream.seek(len(data))
+    assert struct.unpack("!IHHI", stream.read(12))[1:3] == (13, 1)
+try:
+    mrt.inventory(out)
+except ValueError as error:
+    assert "marker" in str(error), error
+else:
+    raise AssertionError("accepted an input containing the reserved marker")
+source.write_bytes(data[:-1])
+try:
+    mrt.inventory(source)
+except ValueError as error:
+    assert "Truncated" in str(error), error
+else:
+    raise AssertionError("accepted a truncated unicast record")
+PY
+	    atf_fail "MRT inventory or replay fixture check failed"
+}
+
+atf_test_case configured
+configured_head()
+{
+	atf_set descr "Inventory the configured MRT dump and verify a bounded sample"
+	atf_set require.progs python3
+	atf_set timeout 1800
+}
+configured_body()
+{
+	local dump limit
+	dump=$(atf_config_get rib_dump '')
+	[ -n "$dump" ] || atf_skip "Set routing.rib_dump to a TABLE_DUMP_V2 file"
+	limit=$(atf_config_get rib_prefixes 10000)
+	PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$(atf_get_srcdir)" python3 - "$dump" "$limit" <<'PYCODE' ||
+import sys
+from pathlib import Path
+import mrt
+
+source = Path(sys.argv[1])
+limit = int(sys.argv[2])
+if not 1 <= limit <= 1000000:
+    raise ValueError("rib_prefixes must be in 1..1000000")
+counts, probes = mrt.inventory(source)
+print(f"{source}: {counts} distinct destinations, probes {probes}", flush=True)
+sample = Path("sample.mrt")
+mrt.subset(source, sample, limit)
+small, probes = mrt.inventory(sample)
+print(f"{sample}: {small} distinct destinations, probes {probes}", flush=True)
+assert small == {af: min(n, limit) for af, n in counts.items()}
+PYCODE
+	    atf_fail "Configured MRT inventory failed"
+}
+
+atf_init_test_cases()
+{
+	atf_add_test_case inventory
+	atf_add_test_case configured
+}

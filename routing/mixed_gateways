@@ -1,0 +1,117 @@
+#!/usr/libexec/atf-sh
+# SPDX-License-Identifier: BSD-2-Clause
+
+. "$(atf_get_srcdir)/../common.subr"
+
+delivery()
+{
+	ping -4 -S 192.0.2.1 -c1 -t1 "$1"
+}
+
+via_first()
+{
+	route -n4 get "$1" >lookup || return 1
+	grep -F "interface: ${first}a" lookup
+}
+
+mixed_routes()
+{
+	local method="$1" first second algo gw dst i
+	local a=192.0.2.2 b=203.0.113.2 a6=2001:db8:a::2 b6=2001:db8:b::2
+	routing_init
+	first=$(vnet_mkepair)
+	second=$(vnet_mkepair)
+	vnet_mkjail peer "${first}b" "${second}b"
+	atf_check -o ignore sysctl -j peer net.inet6.ip6.dad_count=0
+	atf_check ifconfig "${first}a" inet 192.0.2.1/24 up
+	atf_check ifconfig "${first}a" inet6 2001:db8:a::1/64
+	atf_check ifconfig "${second}a" inet 203.0.113.1/24 up
+	atf_check ifconfig "${second}a" inet6 2001:db8:b::1/64
+	atf_check ifconfig -j peer "${first}b" inet "$a/24" up
+	atf_check ifconfig -j peer "${first}b" inet6 "$a6/64"
+	atf_check ifconfig -j peer "${second}b" inet "$b/24" up
+	atf_check ifconfig -j peer "${second}b" inet6 "$b6/64"
+	atf_check ifconfig -j peer lo0 up
+	if [ "$method" = netlink ]; then
+		build_helper nlmpath "$(atf_get_srcdir)/helpers/nlmpath.c"
+	fi
+
+	for i in 1 2 3 4 5 6; do
+		dst="198.18.$i.0"
+		atf_check ifconfig -j peer lo0 inet "198.18.$i.1/32" alias
+		case "$i" in
+		1) set -- "$a6" "$b6" ;;
+		2) set -- "$a" "$b" ;;
+		3) set -- "$a" "$b6" ;;
+		4) set -- "$b6" "$a" ;;
+		5) set -- "$b6" ;;
+		6) set -- "$a" ;;
+		esac
+		if [ "$method" = netlink ] && [ "$#" = 2 ]; then
+			atf_check -o ignore ./nlmpath "$dst" "$@"
+		else
+			for gw in "$@"; do
+				case "$gw" in *:*) family=-inet6 ;; *) family=-inet ;; esac
+				atf_check -o ignore route -n add -inet \
+				    "$dst/24" "$family" "$gw"
+			done
+		fi
+	done
+	for algo in $(sysctl -n net.route.algo.inet.algo_list | tr ',' ' '); do
+		atf_check -o ignore sysctl "net.route.algo.inet.algo=$algo"
+		for i in 1 2 3 4 5 6; do wait_for 20 delivery "198.18.$i.1"; done
+		atf_check ifconfig "${second}a" down
+		for i in 1 2 3 4 6; do
+			wait_for 50 via_first "198.18.$i.1"
+			wait_for 20 delivery "198.18.$i.1"
+		done
+		if delivery 198.18.5.1; then atf_fail "single down leg still delivered"; fi
+		atf_check ifconfig "${second}a" up
+		wait_for 20 delivery 198.18.5.1
+		for i in 1 2 3; do
+			atf_check -o ignore route -n delete -inet 198.18.3.0/24 "$a"
+			atf_check -o ignore route -n add -inet 198.18.3.0/24 "$a"
+			atf_check -o ignore route -n delete -inet 198.18.3.0/24 -inet6 "$b6"
+			atf_check -o ignore route -n add -inet 198.18.3.0/24 -inet6 "$b6"
+		done
+		wait_for 20 delivery 198.18.3.1
+	done
+}
+
+atf_test_case multipath cleanup
+multipath_head()
+{
+	atf_set descr 'IPv4 forwarding over RTA_MULTIPATH with IPv4 and IPv6 gateways'
+	atf_set require.user root
+	atf_set timeout 300
+}
+multipath_body()
+{
+	mixed_routes netlink
+}
+multipath_cleanup()
+{
+	vnet_cleanup
+}
+
+atf_test_case members cleanup
+members_head()
+{
+	atf_set descr 'Append mixed-family gateways one at a time and exercise failover'
+	atf_set require.user root
+	atf_set timeout 300
+}
+members_body()
+{
+	mixed_routes route
+}
+members_cleanup()
+{
+	vnet_cleanup
+}
+
+atf_init_test_cases()
+{
+	atf_add_test_case multipath
+	atf_add_test_case members
+}

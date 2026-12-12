@@ -1,0 +1,135 @@
+#!/usr/libexec/atf-sh
+# SPDX-License-Identifier: BSD-2-Clause
+
+native_head()
+{
+	atf_set descr "Measure $1 on the selected native boot"
+	atf_set require.user root
+	atf_set require.progs "cc python3"
+	atf_set timeout 14400
+}
+
+native_run()
+{
+	local name="$1" kind="$2" output revision side src id dir dispatch listener default_width=1
+	local core
+	shift 2
+	output=$(atf_config_get native_output '')
+	[ -n "$output" ] || atf_skip "Set routing.native_output for native measurements"
+	case "$output" in /*) ;; *) atf_fail "native_output must be an absolute directory";; esac
+	[ -d "$output" ] || atf_fail "Missing output directory $output"
+	[ "$(sysctl -n kern.vm_guest)" = none ] || atf_skip "Native hardware required"
+	[ "$(sysctl -n security.jail.jailed)" = 0 ] || atf_skip "Run on the native host"
+	kldstat -q -m hwpmc || atf_skip "Load the hwpmc module for the running kernel"
+	revision=$(atf_config_get native_revision '')
+	side=$(atf_config_get native_side '')
+	core=$(atf_config_get core 0)
+	[ -n "$revision" ] || atf_fail "Set native_revision to the running Git revision"
+	case "$side" in before|after) ;; *) atf_fail "Set native_side to before or after";; esac
+
+	src=$(atf_get_srcdir)/helpers
+	case "$kind" in
+	control)
+		local worker=control
+		case " $* " in *" --group-request "*) worker=group; default_width=2;; esac
+		atf_check cc -O2 -o "$worker" "$src/$worker.c" "$src/rs.c" "$src/nl.c"
+		listener=$(atf_config_get listener '')
+		if [ -n "$listener" ]; then
+			atf_check cc -O2 -Dmain=crud_main -c "$src/control.c" -o control.o
+			atf_check cc -O2 -o listener "$src/listener.c" control.o "$src/rs.c" "$src/nl.c"
+			set -- "$@" --listener "$listener"
+		fi
+		dispatch=$(atf_config_get dispatch_core '')
+		[ -z "$dispatch" ] || set -- "$@" --dispatch-core "$dispatch"
+		set -- "$@" --weights "$(atf_config_get weights equal)" \
+		    --metric "$(atf_config_get metric 1)"
+		;;
+	walk)
+		atf_check cc -O2 -Dmain=crud_main -c "$src/control.c" -o control.o
+		atf_check cc -O2 -o walk "$src/walk.c" control.o "$src/rs.c" "$src/nl.c"
+		set -- "$@" --weights "$(atf_config_get weights constant)"
+		;;
+	udp)
+		atf_check cc -O2 -o udp-rate "$src/udp-rate.c"
+		atf_check cc -O2 -o udp-withdraw "$src/udp-withdraw.c"
+		set -- "$@" --metrics "$(atf_config_get metrics 1,1,20,20)" \
+		    --flows "$(atf_config_get flows 64)" --packets "$(atf_config_get packets 100000)" \
+		    --pps "$(atf_config_get pps 20000)" --payload "$(atf_config_get payload 64)" \
+		    --counter-cpus "$(atf_config_get counter_cpus "$core")" --weighted
+		;;
+	esac
+	atf_check cc -O2 -fPIC -shared -o counters.so "$src/counters.c" -lpmc
+	dir=$(mktemp -d "$output/$name.XXXXXXXX") || atf_fail "Create raw sample directory"
+	id=${dir##*.}
+	export ROUTING_RUN_ID="$id" PYTHONDONTWRITEBYTECODE=1
+	echo "$dir" >native-dir
+	echo "$dir"
+	python3 "$(atf_get_srcdir)/measurement/sample.py" "$kind" "$dir" "$side" "$revision" \
+	    --kernconf "$(atf_config_get native_kernconf GENERIC-NODEBUG)" \
+	    --core "$core" --rounds "$(atf_config_get rounds 3)" \
+	    --width "$(atf_config_get width "$default_width")" --tiers "$(atf_config_get tiers 1)" \
+	    --routes "$(atf_config_get routes 128)" --events "$(atf_config_get events core)" \
+	    --src-core "$(atf_config_get src_core 1)" --sink-core "$(atf_config_get sink_core 2)" \
+	    "$@" || atf_fail "Measurement failed, see $dir"
+}
+
+native_cleanup()
+{
+	local dir
+	[ -f native-dir ] || return 0
+	read -r dir <native-dir
+	PYTHONDONTWRITEBYTECODE=1 python3 "$(atf_get_srcdir)/measurement/recover.py" "$dir"
+}
+
+native_case()
+{
+	local name="$1" command
+	shift
+	command="$*"
+	atf_test_case "$name" cleanup
+	eval "cmd_${name}=\$command"
+	eval "${name}_head() { native_head \"$name\"; }"
+	eval "${name}_body() { native_run \"$name\" \${cmd_${name}}; }"
+	eval "${name}_cleanup() { native_cleanup; }"
+	atf_add_test_case "$name"
+}
+
+atf_test_case compare
+compare_head()
+{
+	atf_set descr "Compare completed benchmark boots with FreeBSD ministat"
+	atf_set require.progs "ministat python3"
+	atf_set timeout 7200
+}
+compare_body()
+{
+	local input output dir
+	input=$(atf_config_get runs_file '')
+	[ -n "$input" ] || atf_skip "Set routing.runs_file to a list of sample directories"
+	output=$(atf_config_get report_dir '')
+	[ -n "$output" ] || atf_fail "Set routing.report_dir to a new directory"
+	set --
+	while IFS= read -r dir || [ -n "$dir" ]; do
+		[ -z "$dir" ] || set -- "$@" "$dir"
+	done <"$input" || atf_fail "Read $input"
+	[ "$#" -gt 0 ] || atf_fail "Empty sample list"
+	python3 "$(atf_get_srcdir)/measurement/report.py" --out "$output" "$@" ||
+	    atf_fail "Compare native results"
+}
+
+atf_init_test_cases()
+{
+	local api af
+	for af in 4 6; do
+		for api in nl rs; do
+			native_case "${api}${af}_control" control --api "$api" --af "$af"
+			native_case "${api}${af}_group" control --api "$api" --af "$af" --group-request
+		done
+		native_case "udp${af}_rate" udp --af "$af"
+		native_case "udp${af}_withdraw" udp --af "$af" --withdraw
+		native_case "udp${af}_primed" udp --af "$af" --withdraw --prime-neighbors
+	done
+	native_case walk_down walk --action down
+	native_case walk_delete_address walk --action delete-address
+	atf_add_test_case compare
+}

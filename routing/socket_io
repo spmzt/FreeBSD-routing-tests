@@ -1,0 +1,78 @@
+#!/usr/libexec/atf-sh
+# SPDX-License-Identifier: BSD-2-Clause
+
+. "$(atf_get_srcdir)/../common.subr"
+
+atf_test_case import_routes cleanup
+import_routes_head()
+{
+	atf_set descr 'Import IPv4 and IPv6 prefixes and blackholes through PF_ROUTE'
+	atf_set require.user root
+	atf_set require.progs cc
+}
+import_routes_body()
+{
+	two_interfaces
+	build_helper import "$(atf_get_srcdir)/helpers/import.c"
+	atf_check -o inline:"added 2, failed 0\n" ./import <<-ROUTES
+	inet 198.51.100.128/25 192.0.2.2
+	inet6 2001:db8:2::/48 2001:db8:1::2
+	ROUTES
+	atf_check -o match:'gateway: 192.0.2.2' route -n4 get 198.51.100.129
+	atf_check -o match:'gateway: 2001:db8:1::2' route -n6 get 2001:db8:2::1
+	atf_check -o inline:"added 2, failed 0\n" ./import -b <<-ROUTES
+	inet default 0.0.0.0
+	inet6 default ::
+	ROUTES
+	atf_check -o match:BLACKHOLE route -n4 get 198.18.0.1
+	atf_check -o match:BLACKHOLE route -n6 get 2001:db8:3::1
+}
+import_routes_cleanup()
+{
+	vnet_cleanup
+}
+
+atf_test_case notifications cleanup
+notifications_head()
+{
+	atf_set descr 'One PF_ROUTE notification for each changed member'
+	atf_set require.user root
+	atf_set require.progs cc
+}
+notifications_body()
+{
+	two_interfaces
+	build_helper rtmon "$(atf_get_srcdir)/helpers/rtmon.c"
+	local prefix=198.51.100.0/24
+	atf_check -o ignore route add "$prefix" 192.0.2.3 -metric 2
+	atf_check -o ignore route add "$prefix" 192.0.2.4 -metric 2
+	./rtmon >events &
+	local monitor=$!
+	wait_for 50 grep -qx ready events
+	atf_check -o ignore route add "$prefix" 192.0.2.2 -metric 1
+	atf_check -o ignore route add "$prefix" 192.0.2.5 -metric 5
+	atf_check -o ignore route delete "$prefix" 192.0.2.4
+	# A distinct gateway marks the end of the stream under observation.
+	atf_check -o ignore route add 198.18.0.0/24 192.0.2.6
+	wait_for 50 grep -qx 'RTM_ADD gw 192.0.2.6' events
+	kill "$monitor"
+	wait "$monitor" 2>/dev/null || :
+	cat >expected <<-EVENTS
+	ready
+	RTM_ADD gw 192.0.2.2
+	RTM_ADD gw 192.0.2.5
+	RTM_DELETE gw 192.0.2.4
+	RTM_ADD gw 192.0.2.6
+	EVENTS
+	atf_check diff -u expected events
+}
+notifications_cleanup()
+{
+	vnet_cleanup
+}
+
+atf_init_test_cases()
+{
+	atf_add_test_case import_routes
+	atf_add_test_case notifications
+}

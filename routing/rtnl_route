@@ -1,0 +1,16 @@
+#!/bin/sh
+# SPDX-License-Identifier: BSD-2-Clause
+# Compile the native ATF program with the running system's Netlink headers.
+set -eu
+src=$(realpath "$(dirname "$0")")
+dir=$(mktemp -d)
+trap 'rm -f "$dir/rtnl_route"; rmdir "$dir"' EXIT
+cc -O2 -o "$dir/rtnl_route" "$src/helpers/rtnl_route.c" -lprivateatf-c
+case " $* " in
+*" -l "*) ;;
+*)
+	[ "$(sysctl -n security.jail.jailed)" = 1 ] || exit 1
+	ifconfig lo0 inet 127.0.0.1/8 up
+	;;
+esac
+"$dir/rtnl_route" -s "$src" "$@"

@@ -1,0 +1,226 @@
+#!/usr/libexec/atf-sh
+# SPDX-License-Identifier: BSD-2-Clause
+
+. "$(atf_get_srcdir)/../common.subr"
+
+edge()
+{
+	local name="$1" local_addr="$2" peer_addr="$3" pair
+	pair=$(vnet_mkepair)
+	vnet_mkjail "$name" "${pair}b"
+	atf_check ifconfig "${pair}a" inet "$local_addr/30" up
+	atf_check ifconfig -j "$name" "${pair}b" inet "$peer_addr/30" up
+	atf_check ifconfig -j "$name" lo0 inet "$target/32" up
+	atf_check -o ignore route -j "$name" -4 add default "$local_addr"
+}
+
+bridge_port()
+{
+	local name="$1" address="$2" pair
+	pair=$(vnet_mkepair)
+	vnet_mkjail "$name" "${pair}b"
+	atf_check ifconfig -j "$name" "${pair}b" inet "$address/24" up
+	atf_check ifconfig "${pair}a" up
+	atf_check ifconfig "$bridge" addm "${pair}a"
+}
+
+setup()
+{
+	local pair
+	routing_init
+	target=198.18.1.42
+	prefix=198.18.1.0/24
+	if [ "$1" = redirect ] || [ "$2" = redirect ]; then
+		# Redirects require the source and next hop on the same link.
+		bridge=$(vnet_mkbridge)
+		atf_check ifconfig "$bridge" inet 192.0.2.1/24 up
+		bridge_port source 192.0.2.10
+		bridge_port sameif 192.0.2.3
+		atf_check ifconfig -j sameif lo0 inet "$target/32" up
+		# Each probe must continue to traverse the router after a redirect.
+		atf_check -o ignore sysctl -j source net.inet.icmp.drop_redirect=1
+		atf_check -o ignore sysctl net.inet.ip.redirect=1
+	else
+		pair=$(vnet_mkepair)
+		vnet_mkjail source "${pair}b"
+		atf_check ifconfig "${pair}a" inet 192.0.2.1/24 up
+		atf_check ifconfig -j source "${pair}b" inet 192.0.2.10/24 up
+	fi
+	atf_check -o ignore route -j source add "$prefix" 192.0.2.1
+	edge gw1 198.51.100.1 198.51.100.2
+	if [ "$1" = gw2 ] || [ "$2" = gw2 ]; then
+		edge gw2 203.0.113.1 203.0.113.2
+	fi
+	atf_check -o ignore sysctl net.inet.ip.forwarding=1
+	state=absent
+}
+
+probe()
+{
+	jexec source ping -D -c1 -t1 -s "${1:-56}" "$target"
+}
+
+change()
+{
+	local next="$1" operation=change
+	[ "$state" != absent ] || operation=add
+	case "$next" in
+	gw1) set -- 198.51.100.2 -mtu 1500 ;;
+	gw2) set -- 203.0.113.2 ;;
+	redirect) set -- 192.0.2.3 ;;
+	reject) set -- 127.0.0.1 -reject ;;
+	blackhole) set -- 127.0.0.1 -blackhole ;;
+	mtu) set -- 198.51.100.2 -mtu 1300 ;;
+	absent) atf_check -o ignore route -n delete "$prefix" ;;
+	esac
+	if [ "$next" != absent ]; then
+		atf_check -o ignore route -n "$operation" "$prefix" "$@"
+	fi
+	state="$next"
+	case "$state" in
+	gw1|gw2|redirect)
+		atf_check -o match:"gateway: $1" route -n get "$target"
+		wait_for 30 probe
+		;;
+	reject|blackhole|absent)
+		if [ "$state" != absent ]; then
+			atf_check -o match:"$(echo "$state" | tr '[:lower:]' '[:upper:]')" \
+			    route -n get "$target"
+		fi
+		if probe; then atf_fail "$state route forwarded an echo request"; fi
+		;;
+	mtu)
+		atf_check -o match:'mtu 1300([[:space:]]|$)' route -n -o -4 get "$prefix"
+		wait_for 30 probe 1200
+		if probe 1400; then atf_fail "1400-byte DF payload crossed MTU 1300"; fi
+		;;
+	esac
+}
+
+transition()
+{
+	setup "$1" "$2"
+	change "$1"
+	change "$2"
+	change "$1"
+	if [ "$2" = mtu ]; then
+		atf_check -o match:'mtu 1500([[:space:]]|$)' route -n -o -4 get "$prefix"
+		wait_for 30 probe 1400
+	fi
+}
+
+atf_test_case gateway_reject cleanup
+gateway_reject_head()
+{
+	atf_set descr "Forward through gw1, change to reject, then restore"
+	atf_set require.user root
+}
+gateway_reject_body()
+{
+	transition gw1 reject
+}
+gateway_reject_cleanup()
+{
+	vnet_cleanup
+}
+
+atf_test_case gateway_blackhole cleanup
+gateway_blackhole_head()
+{
+	atf_set descr "Forward through gw1, change to blackhole, then restore"
+	atf_set require.user root
+}
+gateway_blackhole_body()
+{
+	transition gw1 blackhole
+}
+gateway_blackhole_cleanup()
+{
+	vnet_cleanup
+}
+
+atf_test_case redirect_gateway cleanup
+redirect_gateway_head()
+{
+	atf_set descr "Forward through redirect, change to gw1, then restore"
+	atf_set require.user root
+}
+redirect_gateway_body()
+{
+	transition redirect gw1
+}
+redirect_gateway_cleanup()
+{
+	vnet_cleanup
+}
+
+atf_test_case path_mtu cleanup
+path_mtu_head()
+{
+	atf_set descr "Forward through gw1, change to mtu, then restore"
+	atf_set require.user root
+}
+path_mtu_body()
+{
+	transition gw1 mtu
+}
+path_mtu_cleanup()
+{
+	vnet_cleanup
+}
+
+atf_test_case withdraw cleanup
+withdraw_head()
+{
+	atf_set descr "Forward through gw1, change to absent, then restore"
+	atf_set require.user root
+}
+withdraw_body()
+{
+	transition gw1 absent
+}
+withdraw_cleanup()
+{
+	vnet_cleanup
+}
+
+atf_test_case replace_gateway cleanup
+replace_gateway_head()
+{
+	atf_set descr "Forward through gw1, change to gw2, then restore"
+	atf_set require.user root
+}
+replace_gateway_body()
+{
+	transition gw1 gw2
+}
+replace_gateway_cleanup()
+{
+	vnet_cleanup
+}
+
+atf_test_case redirect_blackhole cleanup
+redirect_blackhole_head()
+{
+	atf_set descr "Forward through redirect, change to blackhole, then restore"
+	atf_set require.user root
+}
+redirect_blackhole_body()
+{
+	transition redirect blackhole
+}
+redirect_blackhole_cleanup()
+{
+	vnet_cleanup
+}
+
+atf_init_test_cases()
+{
+	atf_add_test_case gateway_reject
+	atf_add_test_case gateway_blackhole
+	atf_add_test_case redirect_gateway
+	atf_add_test_case path_mtu
+	atf_add_test_case withdraw
+	atf_add_test_case replace_gateway
+	atf_add_test_case redirect_blackhole
+}

@@ -1,0 +1,26 @@
+# SPDX-License-Identifier: BSD-2-Clause
+
+# Follow the generated ATF function convention in sys/netpfil/common/runner.subr.
+# Descriptions may contain spaces. The remaining arguments are individual
+# command words from the matrix in atf_init_test_cases().
+benchmark_case()
+{
+	local name="$1" description="$2" command
+	shift 2
+	command="$*"
+	atf_test_case "$name" cleanup
+	eval "description_${name}=\$description"
+	eval "command_${name}=\$command"
+	eval "${name}_head() { benchmark_head \"\${description_${name}}\"; }"
+	eval "${name}_body() { \${command_${name}}; }"
+	eval "${name}_cleanup() { vnet_cleanup; }"
+	atf_add_test_case "$name"
+}
+
+benchmark_head()
+{
+	atf_set descr "$1"
+	atf_set require.user root
+	atf_set require.progs "cc python3"
+	atf_set timeout 7200
+}

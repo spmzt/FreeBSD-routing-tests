@@ -1,0 +1,271 @@
+#!/usr/libexec/atf-sh
+# SPDX-License-Identifier: BSD-2-Clause
+
+. "$(atf_get_srcdir)/../common.subr"
+
+reachable()
+{
+	ping "-$af" -c 1 -t 1 "$1"
+}
+
+unreachable()
+{
+	! reachable "$1"
+}
+
+no_nhop()
+{
+	netstat "-onW$af" >nhops || return 1
+	awk -v a="$g1" -v b="$g2" '
+	    { for (i = 1; i <= NF; i++) if ($i == a || $i == b) { print; found = 1 } }
+	    END { exit found }' nhops
+}
+
+rt()
+{
+	atf_check -o ignore route "-$af" -n "$@"
+}
+
+lookup()
+{
+	local af="$1" algo="$2" family=inet peer pair address other algorithms i
+	local g1 g2 loopback broad inside outside specific net dst default_dst batched
+	[ "$af" = 4 ] || family=inet6
+	algorithms=$(sysctl -n "net.route.algo.$family.algo_list" | tr ',' ' ')
+	case " $algorithms " in *" $algo "*) ;; *) atf_skip "$algo unavailable";; esac
+	routing_init
+	pair=$(vnet_mkepair)
+	vnet_mkjail peer "${pair}b"
+	atf_check -o ignore sysctl -j peer net.inet6.ip6.dad_count=0
+	atf_check ifconfig -j peer lo0 up
+	if [ "$af" = 4 ]; then
+		g1=192.0.2.2; g2=192.0.2.3; loopback=127.0.0.1
+		net=10.1.0.0/16; dst=10.1.0.1
+		broad=10.2.3.0/24; specific=10.2.3.128/25
+		inside=10.2.3.129; outside=10.2.3.1
+		default_dst=172.16.9.1; batched=10.9.0.0/16
+		atf_check ifconfig "${pair}a" inet 192.0.2.1/24 up
+		atf_check ifconfig -j peer "${pair}b" inet "$g1/24" up
+		atf_check ifconfig -j peer "${pair}b" inet "$g2/32" alias
+		for address in "$dst" "$inside" "$outside" "$default_dst"; do
+			atf_check ifconfig -j peer lo0 inet "$address/32" alias
+		done
+	else
+		g1=2001:db8:1::2; g2=2001:db8:1::3; loopback=::1
+		net=2001:db8:a::/48; dst=2001:db8:a::1
+		broad=2001:db8:b::/64; specific=2001:db8:b:0:8000::/65
+		inside=2001:db8:b:0:8000::1; outside=2001:db8:b::1
+		default_dst=2001:db8:f::1; batched=2001:db8:f::/48
+		atf_check ifconfig "${pair}a" inet6 2001:db8:1::1/64 up
+		atf_check ifconfig -j peer "${pair}b" inet6 "$g1/64" up
+		atf_check ifconfig -j peer "${pair}b" inet6 "$g2/128" alias
+		for address in "$dst" "$inside" "$outside" "$default_dst"; do
+			atf_check ifconfig -j peer lo0 inet6 "$address/128" alias
+		done
+	fi
+	# Selecting an already active algorithm can leave automatic selection on.
+	for other in $algorithms; do
+		[ "$other" != "$algo" ] || continue
+		atf_check -o ignore sysctl "net.route.algo.$family.algo=$other"
+		break
+	done
+	atf_check -o ignore sysctl "net.route.algo.$family.algo=$algo"
+
+	rt add "$net" "$g1"
+	rt add "$broad" "$g1"
+	wait_for 20 reachable "$dst"
+	wait_for 20 reachable "$inside"
+	wait_for 20 unreachable "$default_dst"
+	rt add default "$g1"
+	wait_for 20 reachable "$default_dst"
+	rt delete default
+	wait_for 20 unreachable "$default_dst"
+	rt add "$specific" -blackhole "$loopback"
+	wait_for 20 unreachable "$inside"
+	wait_for 20 reachable "$outside"
+	rt delete "$specific"
+	wait_for 20 reachable "$inside"
+
+	rt change "$net" "$g2"
+	atf_check -o match:"gateway: $g2" route "-$af" -n get "$dst"
+	rt add "$net" "$g1"
+	wait_for 20 reachable "$dst"
+	rt delete "$net" "$g2"
+	wait_for 20 reachable "$dst"
+	rt delete "$net" "$g1"
+	wait_for 20 unreachable "$dst"
+
+	if [ "$af" = 4 ]; then
+		batched=172.16.9.0/24
+	fi
+	rt add -nostatic "$batched" "$g2"
+	wait_for 30 reachable "$default_dst"
+	rt delete "$batched"
+	wait_for 30 unreachable "$default_dst"
+
+	if [ "$af" = 4 ]; then
+		build_helper rtbench "$(atf_get_srcdir)/../benchmarks/helpers/rtbench.c"
+		atf_check -o ignore ./rtbench nl-gw 3000 1 "${pair}a" "$g1" "$g2"
+		atf_check -o ignore ./rtbench rs-change 1000 1 "${pair}a" "$g1" "$g2"
+	else
+		for i in $(jot 150); do
+			rt add -nostatic "2001:db8:c:$i::/64" "$g1"
+		done
+		for i in $(jot 60); do rt add "2001:db8:d:$i::/64" "$g2"; done
+		for i in $(jot 150); do rt delete "2001:db8:c:$i::/64"; done
+		for i in $(jot 60); do rt delete "2001:db8:d:$i::/64"; done
+	fi
+	wait_for 20 reachable "$outside"
+	atf_check -o inline:"$algo\n" sysctl -n "net.route.algo.$family.algo"
+	rt delete "$broad"
+	wait_for 50 no_nhop
+
+	# Reuse one gateway after the lookup algorithm has published each route.
+	for i in 1 2 3; do
+		rt add "$net" "$g2"
+		wait_for 30 reachable "$dst"
+		rt delete "$net"
+		wait_for 30 unreachable "$dst"
+	done
+	wait_for 50 no_nhop
+}
+
+atf_test_case radix4 cleanup
+radix4_head()
+{
+	atf_set descr "Check forwarding, churn and nexthop release with radix4"
+	atf_set require.user root
+	atf_set timeout 180
+}
+radix4_body()
+{
+	lookup 4 radix4
+}
+radix4_cleanup()
+{
+	vnet_cleanup
+}
+
+atf_test_case radix4_lockless cleanup
+radix4_lockless_head()
+{
+	atf_set descr "Check forwarding, churn and nexthop release with radix4_lockless"
+	atf_set require.user root
+	atf_set timeout 180
+}
+radix4_lockless_body()
+{
+	lookup 4 radix4_lockless
+}
+radix4_lockless_cleanup()
+{
+	vnet_cleanup
+}
+
+atf_test_case bsearch4 cleanup
+bsearch4_head()
+{
+	atf_set descr "Check forwarding, churn and nexthop release with bsearch4"
+	atf_set require.user root
+	atf_set timeout 180
+}
+bsearch4_body()
+{
+	lookup 4 bsearch4
+}
+bsearch4_cleanup()
+{
+	vnet_cleanup
+}
+
+atf_test_case dxr cleanup
+dxr_head()
+{
+	atf_set descr "Check forwarding, churn and nexthop release with dxr"
+	atf_set require.user root
+	atf_set timeout 180
+}
+dxr_body()
+{
+	lookup 4 dxr
+}
+dxr_cleanup()
+{
+	vnet_cleanup
+}
+
+atf_test_case dpdk_lpm4 cleanup
+dpdk_lpm4_head()
+{
+	atf_set descr "Check forwarding, churn and nexthop release with dpdk_lpm4"
+	atf_set require.user root
+	atf_set timeout 180
+}
+dpdk_lpm4_body()
+{
+	lookup 4 dpdk_lpm4
+}
+dpdk_lpm4_cleanup()
+{
+	vnet_cleanup
+}
+
+atf_test_case radix6 cleanup
+radix6_head()
+{
+	atf_set descr "Check forwarding, churn and nexthop release with radix6"
+	atf_set require.user root
+	atf_set timeout 180
+}
+radix6_body()
+{
+	lookup 6 radix6
+}
+radix6_cleanup()
+{
+	vnet_cleanup
+}
+
+atf_test_case radix6_lockless cleanup
+radix6_lockless_head()
+{
+	atf_set descr "Check forwarding, churn and nexthop release with radix6_lockless"
+	atf_set require.user root
+	atf_set timeout 180
+}
+radix6_lockless_body()
+{
+	lookup 6 radix6_lockless
+}
+radix6_lockless_cleanup()
+{
+	vnet_cleanup
+}
+
+atf_test_case dpdk_lpm6 cleanup
+dpdk_lpm6_head()
+{
+	atf_set descr "Check forwarding, churn and nexthop release with dpdk_lpm6"
+	atf_set require.user root
+	atf_set timeout 180
+}
+dpdk_lpm6_body()
+{
+	lookup 6 dpdk_lpm6
+}
+dpdk_lpm6_cleanup()
+{
+	vnet_cleanup
+}
+
+atf_init_test_cases()
+{
+	atf_add_test_case radix4
+	atf_add_test_case radix4_lockless
+	atf_add_test_case bsearch4
+	atf_add_test_case dxr
+	atf_add_test_case dpdk_lpm4
+	atf_add_test_case radix6
+	atf_add_test_case radix6_lockless
+	atf_add_test_case dpdk_lpm6
+}

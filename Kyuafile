@@ -1,0 +1,6 @@
+syntax(2)
+test_suite("routing")
+
+include("routing/Kyuafile")
+include("protocols/Kyuafile")
+include("benchmarks/Kyuafile")

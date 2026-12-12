@@ -1,0 +1,6 @@
+syntax(2)
+test_suite("routing")
+
+atf_test_program{name="control_plane", execenv="jail", execenv_jail_params="vnet host.hostname=nhgrp-bench", is_exclusive=true}
+atf_test_program{name="forwarding", execenv="jail", execenv_jail_params="vnet allow.raw_sockets", is_exclusive=true}
+atf_test_program{name="native", is_exclusive=true}

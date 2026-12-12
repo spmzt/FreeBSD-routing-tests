@@ -1,0 +1,163 @@
+#!/usr/libexec/atf-sh
+# SPDX-License-Identifier: BSD-2-Clause
+
+. "$(atf_get_srcdir)/../common.subr"
+
+link_pair()
+{
+	local a="$1" b="$2" subnet="$3" pair
+	pair=$(vnet_mkepair)
+	vnet_ifmove "${pair}a" "$a"
+	vnet_ifmove "${pair}b" "$b"
+	vnet_ifrename_jail "$a" "${pair}a" "to_$b"
+	vnet_ifrename_jail "$b" "${pair}b" "to_$a"
+	if [ "$a" = core ] && [ "$fib" = 1 ]; then
+		atf_check ifconfig -j "$a" "to_$b" fib 1
+	fi
+	atf_check ifconfig -j "$a" "to_$b" inet "10.10.$subnet.1/30" up
+	atf_check ifconfig -j "$b" "to_$a" inet "10.10.$subnet.2/30" up
+	atf_check ifconfig -j "$a" "to_$b" inet6 "2001:db8:$subnet::1/64"
+	atf_check ifconfig -j "$b" "to_$a" inet6 "2001:db8:$subnet::2/64"
+}
+
+# A replayed prefix has a real next hop behind each route server. Both
+# independent sink VNETs can use the same addresses from the MRT fixture.
+feed_sink()
+{
+	local edge="$1" target="sink_$1" pair
+	pair=$(vnet_mkepair)
+	vnet_ifmove "${pair}a" "$edge"
+	vnet_mkjail "$target" "${pair}b"
+	atf_check jail -m name="$target" host.hostname="${edge}-feed"
+	atf_check -o ignore sysctl -j "$target" net.inet6.ip6.dad_count=0
+	atf_check ifconfig -j "$edge" "${pair}a" inet 192.0.2.1/30 up
+	atf_check ifconfig -j "$target" "${pair}b" inet 192.0.2.2/30 up
+	atf_check ifconfig -j "$edge" "${pair}a" inet6 2001:db8:feed::1/64
+	atf_check ifconfig -j "$target" "${pair}b" inet6 2001:db8:feed::2/64
+	atf_check ifconfig -j "$target" lo0 inet 198.18.2.1/32 up
+	atf_check ifconfig -j "$target" lo0 inet6 2001:db8:101::1/128
+	atf_check ifconfig -j "$target" lo0 inet 127.0.0.1/8 alias
+	atf_check ifconfig -j "$target" lo0 inet6 ::1/128 alias
+	atf_check -o ignore route -j "$target" -4 add default 192.0.2.1
+	atf_check -o ignore route -j "$target" -6 add default 2001:db8:feed::1
+}
+
+peering()
+{
+	local backend="$1" mode="$2" replay="$3" fib="${4:-0}" node dir file daemon
+	local gobgp gobgpd frr
+	gobgp=$(atf_config_get gobgp gobgp)
+	gobgpd=$(atf_config_get gobgpd /usr/local/libexec/gobgpd)
+	frr=$(atf_config_get frr_dir /usr/local/lib/frr)
+	set --
+	if [ "$replay" != no ]; then
+		command -v "$gobgp" >/dev/null || atf_skip "GoBGP client required"
+		[ -x "$gobgpd" ] || atf_skip "Missing $gobgpd"
+		set -- --replay
+	fi
+	if [ "$replay" = full ] || [ "$replay" = sample ]; then
+		file=$(atf_config_get rib_dump '')
+		[ -n "$file" ] || atf_skip "Set routing.rib_dump to your MRT file"
+		[ -r "$file" ] || atf_fail "Cannot read $file"
+		set -- "$@" --dump "$file"
+		if [ "$replay" = sample ]; then
+			local limit
+			limit=$(atf_config_get rib_prefixes 10000)
+			case "$limit" in ''|*[!0-9]*) atf_fail "Invalid rib_prefixes";; esac
+			[ "$limit" -ge 1 ] && [ "$limit" -le 1000000 ] ||
+			    atf_fail "rib_prefixes must be in 1..1000000"
+			set -- "$@" --sample "$limit"
+		fi
+	fi
+	if [ "$backend" = frr ]; then
+		for daemon in zebra bgpd ospfd ospf6d bfdd; do
+			[ -x "$frr/$daemon" ] || atf_skip "Missing $frr/$daemon"
+		done
+	fi
+
+	routing_init
+	for node in core transit1 transit2 edge1 edge2; do
+		vnet_mkjail "$node"
+		atf_check -o ignore sysctl -j "$node" net.inet.ip.forwarding=1
+		atf_check -o ignore sysctl -j "$node" net.inet6.ip6.forwarding=1
+		atf_check -o ignore sysctl -j "$node" net.inet6.ip6.dad_count=0
+		atf_check -o ignore sysctl -j "$node" net.inet6.ip6.auto_linklocal=1
+		atf_check ifconfig -j "$node" lo0 inet 127.0.0.1/8 up
+		atf_check ifconfig -j "$node" lo0 inet6 ::1/128 alias
+	done
+	if [ "$fib" = 1 ]; then
+		atf_check -o ignore sysctl -j core net.add_addr_allfibs=0
+		atf_check -o ignore sysctl -j core net.fibs=2
+	fi
+	link_pair core transit1 1
+	link_pair core transit2 2
+	link_pair transit1 edge1 3
+	link_pair transit2 edge2 4
+	if [ "$replay" != no ]; then
+		feed_sink edge1
+		feed_sink edge2
+	fi
+
+	dir=$(mktemp -d /tmp/kyua-routing.XXXXXXXX) || atf_fail "mktemp"
+	echo "$dir" >labdir
+	chmod 755 "$dir"
+	PYTHONDONTWRITEBYTECODE=1 python3 "$(atf_get_srcdir)/lab.py" \
+	    "$backend" "$mode" "$dir" --gobgp "$gobgp" --gobgpd "$gobgpd" \
+	    --frr-dir "$frr" --fib "$fib" "$@" || atf_fail "Five-router $backend lab failed"
+}
+
+lab_cleanup()
+{
+	vnet_cleanup
+	if [ -f labdir ]; then
+		local dir
+		read -r dir <labdir
+		case "$dir" in /tmp/kyua-routing.????????) rm -rf -- "$dir";; esac
+	fi
+}
+
+peering_head()
+{
+	local backend="$1" mode="$2" replay="$3" fib="$4" description timeout=360
+	description="$backend IPv4/IPv6 BGP, OSPF and BFD, $mode in FIB $fib"
+	case "$replay" in
+	fixture) description="$description with two GoBGP fixture feeds" ;;
+	sample) description="$description with a sample of the configured MRT dump"; timeout=3600 ;;
+	full) description="$description with the configured full MRT dump"; timeout=7200 ;;
+	esac
+	atf_set descr "$description"
+	atf_set require.user root
+	if [ "$backend" = bird ]; then
+		atf_set require.progs "python3 bird birdc"
+	else
+		atf_set require.progs "python3 vtysh"
+	fi
+	atf_set timeout "$timeout"
+}
+
+# All arguments come from the fixed matrix below. Generate the ATF entry
+# points together so the two daemons always run the same scenarios.
+peering_case()
+{
+	local name="$1"
+	shift
+	atf_test_case "$name" cleanup
+	eval "${name}_head() { peering_head $*; }"
+	eval "${name}_body() { peering $*; }"
+	eval "${name}_cleanup() { lab_cleanup; }"
+	atf_add_test_case "$name"
+}
+
+atf_init_test_cases()
+{
+	local backend mode
+	for backend in bird frr; do
+		for mode in single ecmp; do
+			peering_case "${backend}_${mode}" "$backend" "$mode" no 0
+			peering_case "${backend}_${mode}_mrt" "$backend" "$mode" fixture 0
+			peering_case "${backend}_${mode}_sample_mrt" "$backend" "$mode" sample 0
+			peering_case "${backend}_${mode}_full_mrt" "$backend" "$mode" full 0
+		done
+		peering_case "${backend}_fib1" "$backend" ecmp no 1
+	done
+}

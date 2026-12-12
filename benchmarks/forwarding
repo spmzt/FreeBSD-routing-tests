@@ -1,0 +1,101 @@
+#!/usr/libexec/atf-sh
+# SPDX-License-Identifier: BSD-2-Clause
+
+. "$(atf_get_srcdir)/../common.subr"
+. "$(atf_get_srcdir)/cases.subr"
+
+addr()
+{
+	if [ "$af" = 4 ]; then
+		echo "198.18.$1.$2"
+	else
+		echo "2001:db8:$((1 + $1))::$2"
+	fi
+}
+
+transit()
+{
+	local af="$1" mode="$2" layout="$3" tiers src pair hop metric iface gw
+	local leg=0 family=inet mask=30 dest=198.19.0.1 key=net.inet.ip.forwarding
+	local flows packets pps payload
+	case "$layout" in
+	single) tiers="1" ;;
+	ecmp) tiers="1 1" ;;
+	backup) tiers="1 20" ;;
+	two_tiers) tiers="1 1 20 20" ;;
+	esac
+	routing_init
+	if [ "$af" = 6 ]; then
+		family=inet6; mask=64; dest=2001:db8:ffff::1
+		key=net.inet6.ip6.forwarding
+	fi
+	src=$(atf_get_srcdir)/helpers
+	case "$mode" in
+	withdraw|primed) build_helper udp-withdraw "$src/udp-withdraw.c" ;;
+	*) build_helper udp-rate "$src/udp-rate.c" ;;
+	esac
+	atf_check -o ignore sysctl "$key=1"
+	pair=$(vnet_mkepair)
+	vnet_mkjail source "${pair}a"
+	vnet_mkjail sink
+	for hop in source sink; do
+		atf_check ifconfig -j "$hop" lo0 up
+		atf_check -o ignore sysctl -j "$hop" net.inet6.ip6.dad_count=0
+	done
+	atf_check ifconfig -j source "${pair}a" "$family" "$(addr 0 1)/$mask" up
+	atf_check ifconfig "${pair}b" "$family" "$(addr 0 2)/$mask" up
+	# Resolve the source-to-router neighbor before timing the stream.
+	wait_for 30 jexec source ping "-$af" -c1 -t1 "$(addr 0 2)"
+	atf_check -o ignore route -j source "-$af" add -host "$dest" "$(addr 0 2)"
+	# The source needs an active flow hash even though it has one egress.
+	local dummy=198.19.0.250
+	[ "$af" = 4 ] || dummy=2001:db8:ffff::250
+	for metric in 1 20; do
+		atf_check -o ignore route -j source "-$af" add -host "$dummy" \
+		    "$(addr 0 2)" -metric "$metric"
+	done
+	atf_check ifconfig -j sink lo0 "$family" "$dest/$( [ "$af" = 4 ] && echo 32 || echo 128 )" alias
+	set --
+	for metric in $tiers; do
+		leg=$((leg + 1))
+		pair=$(vnet_mkepair)
+		vnet_ifmove "${pair}b" sink
+		iface="${pair}a"
+		gw=$(addr "$leg" 2)
+		atf_check ifconfig "$iface" "$family" "$(addr "$leg" 1)/$mask" up
+		atf_check ifconfig -j sink "${pair}b" "$family" "$gw/$mask" up
+		atf_check -o ignore route "-$af" add -host "$dest" "$gw" \
+		    -weight "$leg" -metric "$metric"
+		# The cold withdrawal case deliberately leaves standby neighbors unresolved.
+		if [ "$mode" != withdraw ] || [ "$metric" = 1 ]; then
+			wait_for 30 ping "-$af" -c1 -t1 "$gw"
+		fi
+		set -- "$@" "$iface,$gw,$metric"
+	done
+	atf_check -o ignore route -j sink "-$af" add -host "$(addr 0 1)" "$(addr 1 1)"
+	packets=$(atf_config_get packets 4096)
+	flows=$(atf_config_get flows 64)
+	payload=$(atf_config_get payload 64)
+	pps=$(atf_config_get pps 4096)
+	[ "$mode" != unpaced ] || pps=0
+	python3 "$(atf_get_srcdir)/transit.py" "$af" "$dest" "$packets" \
+	    "$flows" "$payload" "$pps" "$mode" "$@" || atf_fail "UDP transit"
+}
+
+atf_init_test_cases()
+{
+	local af mode layout
+	for af in 4 6; do
+		for mode in paced unpaced withdraw primed; do
+			case "$mode" in
+			paced|unpaced) set -- single ecmp backup two_tiers ;;
+			withdraw|primed) set -- backup two_tiers ;;
+			esac
+			for layout do
+				benchmark_case "udp${af}_${mode}_${layout}" \
+				    "IPv$af $mode UDP transit with $layout routing" \
+				    transit "$af" "$mode" "$layout"
+			done
+		done
+	done
+}
